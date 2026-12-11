@@ -116,6 +116,14 @@ class TextParserTest {
         assertEquals(listOf(TocEntry("One", 0), TocEntry("Two", 5)), doc.toc)
     }
 
+    @Test fun epubInlineWrapperAroundBlocksKeepsItsParagraphs() {
+        val wrapped = """<html><body><span id="c1"><div class="title"><p>Chapter two</p></div><p>First <em>para</em>.</p><p>Second para.</p></span></body></html>""".toByteArray()
+        val onlyOpf = """<package xmlns="http://www.idpf.org/2007/opf"><manifest><item id="a" href="ch.xhtml" media-type="application/xhtml+xml"/></manifest>
+            <spine><itemref idref="a"/></spine></package>""".toByteArray()
+        val doc = TextParser.parse("book.epub", zip("OEBPS/ch.xhtml" to wrapped, "OEBPS/content.opf" to onlyOpf, "META-INF/container.xml" to container))
+        assertEquals(listOf("Chapter two", "First para.", "Second para."), doc.blocks.map { it.s })
+    }
+
     @Test fun epubFontObfuscationIsNotDrm() {
         val doc = TextParser.parse("book.epub", epub(encrypted("http://www.idpf.org/2008/embedding")))
         assertEquals("Loomings", doc.blocks[0].s)

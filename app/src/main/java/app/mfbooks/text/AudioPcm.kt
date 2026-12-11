@@ -5,9 +5,11 @@ package app.mfbooks.text
 import android.content.Context
 import android.media.AudioFormat
 import android.media.MediaCodec
+import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.inspector.MediaExtractorCompat
 import app.mfbooks.convert.Resampler
@@ -60,9 +62,50 @@ class PcmReader(private val context: Context, private val tracks: List<Track>, p
     override fun close() { decoder?.close(); decoder = null }
 }
 
+private interface Extractor {
+    val trackCount: Int
+    val sampleTime: Long
+    fun setDataSource(uri: String, headers: Map<String, String>)
+    fun setDataSource(fd: java.io.FileDescriptor)
+    fun getTrackFormat(i: Int): MediaFormat
+    fun selectTrack(i: Int)
+    fun seekTo(us: Long, mode: Int)
+    fun advance(): Boolean
+    fun readSampleData(b: java.nio.ByteBuffer, offset: Int): Int
+    fun release()
+}
+
+private class Media3Extractor(context: Context) : Extractor {
+    private val x = MediaExtractorCompat(context)
+    override val trackCount get() = x.trackCount
+    override val sampleTime get() = x.sampleTime
+    override fun setDataSource(uri: String, headers: Map<String, String>) = x.setDataSource(uri, headers)
+    override fun setDataSource(fd: java.io.FileDescriptor) = x.setDataSource(fd)
+    override fun getTrackFormat(i: Int) = x.getTrackFormat(i)
+    override fun selectTrack(i: Int) = x.selectTrack(i)
+    override fun seekTo(us: Long, mode: Int) = x.seekTo(us, mode)
+    override fun advance() = x.advance()
+    override fun readSampleData(b: java.nio.ByteBuffer, offset: Int) = x.readSampleData(b, offset)
+    override fun release() = x.release()
+}
+
+private class PlatformExtractor : Extractor {
+    private val x = MediaExtractor()
+    override val trackCount get() = x.trackCount
+    override val sampleTime get() = x.sampleTime
+    override fun setDataSource(uri: String, headers: Map<String, String>) = x.setDataSource(uri, headers)
+    override fun setDataSource(fd: java.io.FileDescriptor) = x.setDataSource(fd)
+    override fun getTrackFormat(i: Int) = x.getTrackFormat(i)
+    override fun selectTrack(i: Int) = x.selectTrack(i)
+    override fun seekTo(us: Long, mode: Int) = x.seekTo(us, mode)
+    override fun advance() = x.advance()
+    override fun readSampleData(b: java.nio.ByteBuffer, offset: Int) = x.readSampleData(b, offset)
+    override fun release() = x.release()
+}
+
 /** One file from [startMs]: the extract → decode → downmix → [Resampler] steps of OpusTranscoder, without the encoder. */
 private class TrackDecoder(context: Context, track: Track, startMs: Long, private val cancelled: () -> Boolean) : Closeable {
-    private val ex = MediaExtractorCompat(context) // the player's parser: the platform one finds no audio in some long m4b files
+    private var ex: Extractor = Media3Extractor(context) // the player's parser: the platform one finds no audio in some long m4b files
     private var fd: ParcelFileDescriptor? = null
     private var dec: MediaCodec? = null
     private val info = MediaCodec.BufferInfo()
@@ -76,13 +119,7 @@ private class TrackDecoder(context: Context, track: Track, startMs: Long, privat
 
     init {
         try {
-            if (track.isRemote) ex.setDataSource(track.uri, Server.authHeader()?.let { mapOf("Authorization" to it) } ?: emptyMap())
-            else {
-                fd = context.contentResolver.openFileDescriptor(Uri.parse(track.uri), "r") ?: throw IOException("can't open ${track.fileName}")
-                ex.setDataSource(fd!!.fileDescriptor)
-            }
-            val t = (0 until ex.trackCount).firstOrNull { ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true }
-                ?: throw IOException("no audio track in ${track.fileName}")
+            val t = open(context, track)
             ex.selectTrack(t)
             val f = ex.getTrackFormat(t)
             val mime = f.getString(MediaFormat.KEY_MIME)!!
@@ -94,12 +131,38 @@ private class TrackDecoder(context: Context, track: Track, startMs: Long, privat
                 // estimate, because walking would download everything before the seek point.
                 if (mime == MediaFormat.MIMETYPE_AUDIO_MPEG && !track.isRemote) {
                     while (ex.sampleTime != -1L && ex.sampleTime < seekUs) { check(); if (!ex.advance()) break }
-                } else ex.seekTo(seekUs, MediaExtractorCompat.SEEK_TO_PREVIOUS_SYNC)
+                } else ex.seekTo(seekUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             }
             val anchor = ex.sampleTime.takeIf { it != -1L } ?: target
             dropUs = (target - anchor).coerceAtLeast(0)
             dec = MediaCodec.createDecoderByType(mime).apply { configure(f, null, null, 0); start() }
         } catch (e: Throwable) { close(); throw e }
+    }
+
+    /**
+     * Opens [track] and returns its audio track index. Media3 first; if it rejects the file (a ParserException such as
+     * "contentIsMalformed") the platform extractor gets a go, because each parser accepts some files the other doesn't.
+     */
+    private fun open(context: Context, track: Track): Int {
+        try {
+            return openWith(ex, context, track)
+        } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            Log.w("PcmReader", "Media3 couldn't read ${track.fileName}, trying the platform extractor", e)
+            runCatching { ex.release() }
+            runCatching { fd?.close() }; fd = null
+            ex = PlatformExtractor()
+            return try { openWith(ex, context, track) } catch (e2: Exception) { e2.addSuppressed(e); throw e2 }
+        }
+    }
+
+    private fun openWith(ex: Extractor, context: Context, track: Track): Int {
+        if (track.isRemote) ex.setDataSource(track.uri, Server.authHeader()?.let { mapOf("Authorization" to it) } ?: emptyMap())
+        else {
+            fd = context.contentResolver.openFileDescriptor(Uri.parse(track.uri), "r") ?: throw IOException("can't open ${track.fileName}")
+            ex.setDataSource(fd!!.fileDescriptor)
+        }
+        return (0 until ex.trackCount).firstOrNull { ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true }
+            ?: throw IOException("no audio track in ${track.fileName}")
     }
 
     private fun check() { if (cancelled()) throw CancellationException("cancelled") }

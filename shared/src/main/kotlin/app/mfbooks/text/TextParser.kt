@@ -274,6 +274,7 @@ private fun parseFb2(bytes: ByteArray, source: TextSource): BookTextDoc {
 private val FONT_OBFUSCATION = setOf("http://www.idpf.org/2008/embedding", "http://ns.adobe.com/pdf/enc#RC")
 private val NOT_TEXT = Regex("""\.(jpe?g|png|gif|webp|svg|bmp|ttf|otf|woff2?|mp3|m4a|mp4|aac|ogg|css|js)$""", RegexOption.IGNORE_CASE)
 private val HEADINGS = mapOf("h1" to BlockKind.H1, "h2" to BlockKind.H2, "h3" to BlockKind.H3, "h4" to BlockKind.H3, "h5" to BlockKind.H3, "h6" to BlockKind.H3)
+private val NESTED_BLOCKS = (BLOCK_TAGS + HEADINGS.keys + "blockquote").joinToString(",")
 private val NOTE_TYPES = Regex("""\b(footnotes?|endnotes?|rearnotes?)\b""")
 private val VOID_TAGS = setOf("area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr")
 private val SELF_CLOSED = Regex("""<([a-zA-Z][\w:-]*)((?:\s[^<>]*)?)/>""")
@@ -327,6 +328,9 @@ private fun Out.walkHtml(el: Element, kind: String) {
                 anchor(n as Element)
                 walkHtml(n, if (NOTE_TYPES.containsMatchIn(n.attr("epub:type"))) BlockKind.NOTE else kind)
             }
+            // An inline wrapper around blocks (`<span id="c1"><div>…</div></span>`, common in FB2 conversions) would
+            // otherwise flatten its whole chapter into one block.
+            n is Element && n.selectFirst(NESTED_BLOCKS) != null -> { flush(); anchor(n); walkHtml(n, kind) }
             else -> run.add(n) // += is ambiguous here: a smart-cast Element is also an Iterable
         }
     }
